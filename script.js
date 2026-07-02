@@ -35,6 +35,15 @@ document.addEventListener("DOMContentLoaded", () => {
     // Edit this list to whoever should have admin powers in your server.
     const ADMIN_USERNAMES = ["cowmilk"];
 
+    // Get a free API key at https://tenor.com/gifapi to enable GIF search.
+    // Without a key, the GIF picker will show an instructional message instead.
+    const TENOR_API_KEY = "YOUR_TENOR_API_KEY";
+
+    // Tracks each channel's slowmode/lock settings once loaded, and when I
+    // personally last sent a message in each channel (for slowmode enforcement).
+    let channelSettingsCache = {};
+    let lastSentTimestampPerChannel = {};
+
     const EMOJI_SHORTCODES = {
         ":sob:": "😭", ":smile:": "😀", ":joy:": "😂", ":fire:": "🔥", ":eyes:": "👀", ":100:": "💯", ":milk:": "🥛"
     };
@@ -44,6 +53,9 @@ document.addEventListener("DOMContentLoaded", () => {
     // --- CHANNEL UNREAD-TRACKING STATE ---
     let channelLastMessageTimestamps = {};
     let watchedUnreadChannels = new Set();
+    let watchedVoiceParticipantChannels = new Set();
+    let currentPinnedListenerRef = null;
+    let latestPinnedMessagesData = {};
 
     // --- TYPING INDICATOR STATE ---
     let typingTimeout = null;
@@ -53,8 +65,16 @@ document.addEventListener("DOMContentLoaded", () => {
     const channelHeaderTitle = document.getElementById("headerChannelName");
     const chatInput = document.getElementById("messageInputField");
     const chatMessagesContainer = document.querySelector(".chat-messages");
-    const dynamicChannelContainerRail = document.getElementById("dynamicChannelContainerRail");
+    const categorizedChannelListContainer = document.getElementById("categorizedChannelListContainer");
+    const createNewCategoryActionBtn = document.getElementById("createNewCategoryActionBtn");
     const createNewChannelActionBtn = document.getElementById("createNewChannelActionBtn");
+    const createNewVoiceChannelActionBtn = document.getElementById("createNewVoiceChannelActionBtn");
+    const voiceStatusBar = document.getElementById("voiceStatusBar");
+    const voiceStatusChannelName = document.getElementById("voiceStatusChannelName");
+    const voiceMuteBtn = document.getElementById("voiceMuteBtn");
+    const voiceDeafenBtn = document.getElementById("voiceDeafenBtn");
+    const voiceLeaveBtn = document.getElementById("voiceLeaveBtn");
+    const remoteAudioContainer = document.getElementById("remoteAudioContainer");
     
     const appContainer = document.getElementById("appContainer");
     const menuToggleBtn = document.getElementById("menuToggleBtn");
@@ -78,12 +98,35 @@ document.addEventListener("DOMContentLoaded", () => {
     const cancelReplyBtn = document.getElementById("cancelReplyBtn");
 
     const imageAttachmentFileInput = document.getElementById("imageAttachmentFileInput");
+    const dragDropOverlay = document.getElementById("dragDropOverlay");
     const emojiMenuBtn = document.getElementById("emojiMenuBtn");
     const emojiPickerTray = document.getElementById("emojiPickerTray");
+    const gifMenuBtn = document.getElementById("gifMenuBtn");
+    const gifPickerTray = document.getElementById("gifPickerTray");
+    const gifSearchInput = document.getElementById("gifSearchInput");
+    const gifResultsGrid = document.getElementById("gifResultsGrid");
+
+    const imageLightboxOverlay = document.getElementById("imageLightboxOverlay");
+    const lightboxImage = document.getElementById("lightboxImage");
+    const lightboxUploader = document.getElementById("lightboxUploader");
+    const lightboxTime = document.getElementById("lightboxTime");
+    const lightboxOpenOriginal = document.getElementById("lightboxOpenOriginal");
+    const lightboxCloseBtn = document.getElementById("lightboxCloseBtn");
+
+    const adminClearUserInput = document.getElementById("adminClearUserInput");
+    const adminClearUserBtn = document.getElementById("adminClearUserBtn");
+    const adminSlowmodeSeconds = document.getElementById("adminSlowmodeSeconds");
+    const adminSlowmodeBtn = document.getElementById("adminSlowmodeBtn");
+    const adminLockToggleBtn = document.getElementById("adminLockToggleBtn");
 
     const messageSearchInput = document.getElementById("messageSearchInput");
     const typingIndicatorBar = document.getElementById("typingIndicatorBar");
     const ttsMuteToggleBtn = document.getElementById("ttsMuteToggleBtn");
+    const pinnedMessagesBtn = document.getElementById("pinnedMessagesBtn");
+    const pinnedCountBadge = document.getElementById("pinnedCountBadge");
+    const pinnedMessagesPanel = document.getElementById("pinnedMessagesPanel");
+    const pinnedPanelList = document.getElementById("pinnedPanelList");
+    const closePinnedPanelBtn = document.getElementById("closePinnedPanelBtn");
 
     const openAdminPanelBtn = document.getElementById("openAdminPanelBtn");
     const adminPanelModal = document.getElementById("adminPanelModal");
@@ -119,10 +162,23 @@ document.addEventListener("DOMContentLoaded", () => {
         return "fallback_" + Math.abs(hash).toString(16);
     }
 
+    // --- CONNECTION STATUS MONITORING ---
+    const connectedRef = database.ref(".info/connected");
+    const connectionStatusEl = document.querySelector('.connection-status');
+    
+    connectedRef.on("value", (snap) => {
+        if (snap.val() === true) {
+            console.log("Connected to Firebase");
+            if (connectionStatusEl) connectionStatusEl.classList.remove('offline');
+        } else {
+            console.warn("Disconnected from Firebase");
+            if (connectionStatusEl) connectionStatusEl.classList.add('offline');
+        }
+    });
+
     // --- 3. THE PRESENCE HEARTBEAT SYSTEM ---
     function initializeUserPresence() {
         const myPresenceRef = database.ref(`presence/${mySessionUid}`);
-        const connectedRef = database.ref(".info/connected");
 
         connectedRef.on("value", (snap) => {
             if (snap.val() === true) {
@@ -165,6 +221,15 @@ document.addEventListener("DOMContentLoaded", () => {
 
     database.ref("mutedUsers").on("value", (snapshot) => {
         localMuteRegistry = snapshot.val() || {};
+    });
+
+    database.ref("serverMetadata/channelSettings").on("value", (snapshot) => {
+        channelSettingsCache = snapshot.val() || {};
+        updateChatInputLockPlaceholder();
+        // Update admin panel lock button if open
+        if (adminPanelModal && adminPanelModal.style.display === "flex") {
+            renderAdminPanel();
+        }
     });
 
     function syncGlobalPresenceDirectory(presenceData) {
@@ -236,13 +301,23 @@ document.addEventListener("DOMContentLoaded", () => {
         return card;
     }
 
-    // --- 4. CHANNEL MANAGEMENT ENGINE ---
-    function initializeChannelMetadataManager() {
-        const channelsMetaRef = database.ref("serverMetadata/channels");
+    // --- 4. CHANNEL MANAGEMENT ENGINE (categories + text channels) ---
+    let categoriesCache = {};
+    let textChannelsCache = {};
+    let textChannelCategoryCache = {};
+    let voiceChannelsCache = {};
+    let voiceChannelCategoryCache = {};
 
-        channelsMetaRef.once("value", (snapshot) => {
+    function initializeCategorizedChannelSidebar() {
+        const categoriesRef = database.ref("serverMetadata/categories");
+        const channelsRef = database.ref("serverMetadata/channels");
+        const channelCatRef = database.ref("serverMetadata/channelCategoryAssignment");
+        const voiceRef = database.ref("serverMetadata/voiceChannels");
+        const voiceCatRef = database.ref("serverMetadata/voiceChannelCategoryAssignment");
+
+        channelsRef.once("value", (snapshot) => {
             if (!snapshot.exists()) {
-                channelsMetaRef.set({
+                channelsRef.set({
                     "welcome-and-rules": true,
                     "announcements": true,
                     "resources": true,
@@ -251,59 +326,109 @@ document.addEventListener("DOMContentLoaded", () => {
                 });
             }
         });
-
-        channelsMetaRef.on("value", (snapshot) => {
-            if (!dynamicChannelContainerRail) return;
-            dynamicChannelContainerRail.innerHTML = "";
-            if (!snapshot.exists()) return;
-
-            snapshot.forEach(childCh => {
-                const chKey = childCh.key;
-                const chElement = document.createElement("div");
-                chElement.classList.add("channel");
-                if (chKey === currentChannel) chElement.classList.add("active");
-                chElement.setAttribute("data-ch", chKey);
-
-                chElement.innerHTML = `
-                    <div class="channel-left-group">
-                        <span class="hash-symbol">#</span>
-                        <span>${escapeHTML(chKey)}</span>
-                    </div>
-                    <button class="delete-channel-trash" title="Delete Channel">🗑️</button>
-                `;
-
-                chElement.addEventListener("click", () => {
-                    if (currentChannel === chKey) return;
-                    currentChannel = chKey;
-                    if (channelHeaderTitle) channelHeaderTitle.textContent = chKey;
-                    if (chatInput) chatInput.placeholder = `Message #${chKey}`;
-                    appContainer?.classList.remove("menu-open");
-                    activeReplyTargetId = null;
-                    if (replyPreviewBar) replyPreviewBar.style.display = "none";
-                    if (messageSearchInput) messageSearchInput.value = "";
-                    
-                    document.querySelector(".channel.active")?.classList.remove("active");
-                    chElement.classList.add("active");
-                    
-                    syncChannelMessages(currentChannel);
-                    renderTypingIndicator();
-                    attachTtsListenerForChannel(currentChannel);
+        voiceRef.once("value", (snapshot) => {
+            if (!snapshot.exists()) voiceRef.set({ "General": true, "Gaming": true });
+        });
+        categoriesRef.once("value", (snapshot) => {
+            if (!snapshot.exists()) {
+                categoriesRef.set({
+                    "Text Channels": { order: 0 },
+                    "Voice Channels": { order: 1 }
                 });
+            }
+        });
 
-                chElement.querySelector(".delete-channel-trash").addEventListener("click", (e) => {
-                    e.stopPropagation();
-                    if (confirm(`Are you sure you want to permanently delete channel #${chKey}?`)) {
-                        database.ref(`serverMetadata/channels/${chKey}`).remove();
-                        database.ref(`channels/${chKey}`).remove();
-                        if (currentChannel === chKey) {
-                            currentChannel = "welcome-and-rules";
-                            database.ref("serverMetadata/channels/welcome-and-rules").set(true);
-                        }
-                    }
-                });
+        categoriesRef.on("value", (snap) => { categoriesCache = snap.val() || {}; renderCategorizedSidebar(); });
+        channelsRef.on("value", (snap) => { textChannelsCache = snap.val() || {}; renderCategorizedSidebar(); });
+        channelCatRef.on("value", (snap) => { textChannelCategoryCache = snap.val() || {}; renderCategorizedSidebar(); });
+        voiceRef.on("value", (snap) => { voiceChannelsCache = snap.val() || {}; renderCategorizedSidebar(); });
+        voiceCatRef.on("value", (snap) => { voiceChannelCategoryCache = snap.val() || {}; renderCategorizedSidebar(); });
+    }
 
-                dynamicChannelContainerRail.appendChild(chElement);
+    function renderCategorizedSidebar() {
+        if (!categorizedChannelListContainer) return;
+        categorizedChannelListContainer.innerHTML = "";
 
+        const groups = {};
+        function ensureGroup(name) {
+            if (!groups[name]) groups[name] = { text: [], voice: [] };
+            return groups[name];
+        }
+
+        Object.keys(textChannelsCache).forEach(chKey => {
+            const cat = textChannelCategoryCache[chKey] || "Text Channels";
+            ensureGroup(cat).text.push(chKey);
+        });
+        Object.keys(voiceChannelsCache).forEach(chKey => {
+            const cat = voiceChannelCategoryCache[chKey] || "Voice Channels";
+            ensureGroup(cat).voice.push(chKey);
+        });
+        Object.keys(categoriesCache).forEach(catName => ensureGroup(catName));
+
+        const sortedCatNames = Object.keys(groups).sort((a, b) => {
+            const orderA = categoriesCache[a]?.order ?? 999999;
+            const orderB = categoriesCache[b]?.order ?? 999999;
+            if (orderA !== orderB) return orderA - orderB;
+            return a.localeCompare(b);
+        });
+
+        sortedCatNames.forEach(catName => {
+            const group = groups[catName];
+            const isCollapsed = localStorage.getItem(`cowmilk_cat_collapsed_${catName}`) === "true";
+
+            const block = document.createElement("div");
+            block.classList.add("category-block");
+            if (isCollapsed) block.classList.add("collapsed");
+
+            const headerRow = document.createElement("div");
+            headerRow.classList.add("category-header-row");
+            headerRow.innerHTML = `
+                <div class="category-header-left">
+                    <span class="category-collapse-arrow">▼</span>
+                    <span class="category">${escapeHTML(catName.toUpperCase())}</span>
+                </div>
+                <button class="category-delete-btn" title="Delete Category">🗑️</button>
+            `;
+            headerRow.addEventListener("click", (e) => {
+                if (e.target.closest(".category-delete-btn")) return;
+                block.classList.toggle("collapsed");
+                localStorage.setItem(`cowmilk_cat_collapsed_${catName}`, block.classList.contains("collapsed"));
+            });
+            headerRow.querySelector(".category-delete-btn").addEventListener("click", (e) => {
+                e.stopPropagation();
+                if (group.text.length > 0 || group.voice.length > 0) {
+                    alert("Move or delete all channels out of this category before deleting it.");
+                    return;
+                }
+                if (confirm(`Delete empty category "${catName}"?`)) {
+                    database.ref(`serverMetadata/categories/${catName}`).remove();
+                }
+            });
+
+            const body = document.createElement("div");
+            body.classList.add("category-body", "channel-list");
+
+            group.text.forEach(chKey => body.appendChild(buildTextChannelRow(chKey)));
+            group.voice.forEach(chKey => {
+                body.appendChild(buildVoiceChannelRow(chKey));
+                const participantsBox = document.createElement("div");
+                participantsBox.classList.add("voice-channel-participants");
+                participantsBox.id = `voice-participants-${chKey}`;
+                body.appendChild(participantsBox);
+
+                if (!watchedVoiceParticipantChannels.has(chKey)) {
+                    watchedVoiceParticipantChannels.add(chKey);
+                    database.ref(`voicePresence/${chKey}`).on("value", (psnap) => {
+                        renderVoiceParticipants(chKey, psnap);
+                    });
+                }
+            });
+
+            block.appendChild(headerRow);
+            block.appendChild(body);
+            categorizedChannelListContainer.appendChild(block);
+
+            group.text.forEach(chKey => {
                 if (!watchedUnreadChannels.has(chKey)) {
                     watchedUnreadChannels.add(chKey);
                     watchChannelForUnread(chKey);
@@ -314,16 +439,414 @@ document.addEventListener("DOMContentLoaded", () => {
         });
     }
 
+    function buildTextChannelRow(chKey) {
+        const chElement = document.createElement("div");
+        chElement.classList.add("channel");
+        if (chKey === currentChannel) chElement.classList.add("active");
+        chElement.setAttribute("data-ch", chKey);
+
+        chElement.innerHTML = `
+            <div class="channel-left-group">
+                <span class="hash-symbol">#</span>
+                <span>${escapeHTML(chKey)}</span>
+            </div>
+            <button class="delete-channel-trash" title="Delete Channel">🗑️</button>
+        `;
+
+        chElement.addEventListener("click", () => {
+            if (currentChannel === chKey) return;
+            currentChannel = chKey;
+            if (channelHeaderTitle) channelHeaderTitle.textContent = chKey;
+            updateChatInputLockPlaceholder();
+            appContainer?.classList.remove("menu-open");
+            activeReplyTargetId = null;
+            if (replyPreviewBar) replyPreviewBar.style.display = "none";
+            if (messageSearchInput) messageSearchInput.value = "";
+            if (pinnedMessagesPanel) pinnedMessagesPanel.style.display = "none";
+
+            document.querySelector(".channel.active")?.classList.remove("active");
+            chElement.classList.add("active");
+
+            syncChannelMessages(currentChannel);
+            renderTypingIndicator();
+            attachTtsListenerForChannel(currentChannel);
+            watchPinnedMessagesForChannel(currentChannel);
+            
+            // Clear search when changing channels
+            if (messageSearchInput) messageSearchInput.value = "";
+            // Reset all message displays
+            document.querySelectorAll(".message-wrapper-block").forEach(w => w.style.display = "");
+        });
+
+        chElement.querySelector(".delete-channel-trash").addEventListener("click", (e) => {
+            e.stopPropagation();
+            if (confirm(`Are you sure you want to permanently delete channel #${chKey}?`)) {
+                database.ref(`serverMetadata/channels/${chKey}`).remove();
+                database.ref(`serverMetadata/channelCategoryAssignment/${chKey}`).remove();
+                database.ref(`channels/${chKey}`).remove();
+                if (currentChannel === chKey) {
+                    currentChannel = "welcome-and-rules";
+                    database.ref("serverMetadata/channels/welcome-and-rules").set(true);
+                }
+            }
+        });
+
+        return chElement;
+    }
+
+    if (createNewCategoryActionBtn) {
+        createNewCategoryActionBtn.addEventListener("click", () => {
+            const rawName = prompt("Enter name for new category:");
+            if (!rawName) return;
+            const trimmed = rawName.trim();
+            if (trimmed === "") return alert("Invalid category name.");
+            database.ref(`serverMetadata/categories/${trimmed}`).set({ order: Date.now() });
+        });
+    }
+
     if (createNewChannelActionBtn) {
         createNewChannelActionBtn.addEventListener("click", () => {
             const rawName = prompt("Enter name for new text channel:");
             if (!rawName) return;
             const processedChannelName = rawName.toLowerCase().replace(/[^a-z0-9-_]/g, "-");
             if (processedChannelName.trim() === "") return alert("Invalid channel layout naming.");
-            
+
+            const rawCategory = prompt("Which category? (leave blank for default \"Text Channels\")");
+            const categoryName = (rawCategory || "").trim();
+
             database.ref(`serverMetadata/channels/${processedChannelName}`).set(true);
+            if (categoryName !== "") {
+                database.ref(`serverMetadata/channelCategoryAssignment/${processedChannelName}`).set(categoryName);
+                database.ref(`serverMetadata/categories/${categoryName}`).once("value", (snap) => {
+                    if (!snap.exists()) database.ref(`serverMetadata/categories/${categoryName}`).set({ order: Date.now() });
+                });
+            }
         });
     }
+
+    // --- 4b. VOICE CHANNEL SYSTEM (WebRTC mesh, signaled over Firebase) ---
+
+    // Free public STUN server for NAT traversal. Works for most home networks.
+    // If people on restrictive networks (school/corporate wifi) can't connect,
+    // you'll need to add a TURN server here too, e.g.:
+    // { urls: "turn:your-turn-server.com:3478", username: "...", credential: "..." }
+    const RTC_ICE_SERVERS = {
+        iceServers: [
+            { urls: "stun:stun.l.google.com:19302" },
+            { urls: "stun:stun1.l.google.com:19302" }
+        ]
+    };
+
+    let activeVoiceChannel = null;
+    let localAudioStream = null;
+    let voicePeerConnections = {};   // remoteUid -> RTCPeerConnection
+    let voiceRemoteAudioEls = {};    // remoteUid -> <audio> element
+    let voicePresenceListenerRef = null;
+    let voiceSignalListenerRef = null;
+    let isMicMuted = false;
+    let isDeafened = false;
+
+    function buildVoiceChannelRow(chKey) {
+        const row = document.createElement("div");
+        row.classList.add("voice-channel-row");
+        if (chKey === activeVoiceChannel) row.classList.add("currently-joined");
+        row.setAttribute("data-vc", chKey);
+
+        row.innerHTML = `
+            <div class="voice-channel-left-group">
+                <span>🔊</span>
+                <span>${escapeHTML(chKey)}</span>
+            </div>
+            <button class="delete-channel-trash-voice" title="Delete Voice Channel">🗑️</button>
+        `;
+
+        row.addEventListener("click", (e) => {
+            if (e.target.closest(".delete-channel-trash-voice")) return;
+            if (activeVoiceChannel === chKey) return;
+            joinVoiceChannel(chKey);
+        });
+
+        row.querySelector(".delete-channel-trash-voice").addEventListener("click", (e) => {
+            e.stopPropagation();
+            if (confirm(`Delete voice channel "${chKey}"?`)) {
+                if (activeVoiceChannel === chKey) leaveVoiceChannel();
+                database.ref(`serverMetadata/voiceChannels/${chKey}`).remove();
+                database.ref(`serverMetadata/voiceChannelCategoryAssignment/${chKey}`).remove();
+                database.ref(`voicePresence/${chKey}`).remove();
+            }
+        });
+
+        return row;
+    }
+
+    function renderVoiceParticipants(channelKey, snapshot) {
+        const box = document.getElementById(`voice-participants-${channelKey}`);
+        if (!box) return;
+        box.innerHTML = "";
+        
+        const participants = [];
+        snapshot.forEach(child => {
+            participants.push({ uid: child.key, data: child.val() });
+        });
+
+        // Sort: show current user first, then others
+        participants.sort((a, b) => {
+            if (a.uid === mySessionUid) return -1;
+            if (b.uid === mySessionUid) return 1;
+            return a.data.username.localeCompare(b.data.username);
+        });
+
+        participants.forEach(({ uid, data: p }) => {
+            const row = document.createElement("div");
+            row.classList.add("voice-participant-row");
+            if (p.muted) row.classList.add("is-muted-icon");
+
+            const avatarHTML = p.avatarUrl
+                ? `<img class="voice-participant-avatar" src="${escapeHTML(p.avatarUrl)}">`
+                : `<div class="voice-participant-avatar-fallback">${p.username.charAt(0).toUpperCase()}</div>`;
+
+            const isMe = uid === mySessionUid;
+            row.innerHTML = `${avatarHTML}<span>${escapeHTML(p.username)}${isMe ? ' (you)' : ''}</span>`;
+            box.appendChild(row);
+        });
+    }
+
+    if (createNewVoiceChannelActionBtn) {
+        createNewVoiceChannelActionBtn.addEventListener("click", () => {
+            const rawName = prompt("Enter name for new voice channel:");
+            if (!rawName) return;
+            const trimmed = rawName.trim();
+            if (trimmed === "") return alert("Invalid voice channel name.");
+
+            const rawCategory = prompt("Which category? (leave blank for default \"Voice Channels\")");
+            const categoryName = (rawCategory || "").trim();
+
+            database.ref(`serverMetadata/voiceChannels/${trimmed}`).set(true);
+            if (categoryName !== "") {
+                database.ref(`serverMetadata/voiceChannelCategoryAssignment/${trimmed}`).set(categoryName);
+                database.ref(`serverMetadata/categories/${categoryName}`).once("value", (snap) => {
+                    if (!snap.exists()) database.ref(`serverMetadata/categories/${categoryName}`).set({ order: Date.now() });
+                });
+            }
+        });
+    }
+
+    async function joinVoiceChannel(channelKey) {
+        if (activeVoiceChannel) await leaveVoiceChannel();
+
+        try {
+            localAudioStream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+        } catch (err) {
+            alert("Couldn't access your microphone. Check your browser's mic permissions and try again.");
+            return;
+        }
+
+        activeVoiceChannel = channelKey;
+        isMicMuted = false;
+        isDeafened = false;
+        updateVoiceControlButtonsUI();
+
+        if (voiceStatusBar) voiceStatusBar.style.display = "flex";
+        if (voiceStatusChannelName) voiceStatusChannelName.textContent = channelKey;
+        document.querySelectorAll(".voice-channel-row").forEach(r => {
+            r.classList.toggle("currently-joined", r.getAttribute("data-vc") === channelKey);
+        });
+
+        // Snapshot who's already in the channel BEFORE I announce myself -
+        // I am responsible for initiating offers to all of them. Anyone who
+        // joins AFTER me will be responsible for initiating toward me instead,
+        // which avoids both sides racing to offer each other at once ("glare").
+        const alreadyPresentSnap = await database.ref(`voicePresence/${channelKey}`).once("value");
+        const peersToOffer = [];
+        alreadyPresentSnap.forEach(child => { if (child.key !== mySessionUid) peersToOffer.push(child.key); });
+
+        const myVoiceRef = database.ref(`voicePresence/${channelKey}/${mySessionUid}`);
+        myVoiceRef.onDisconnect().remove();
+        await myVoiceRef.set({
+            username: currentUser.username,
+            avatarUrl: currentUser.avatarUrl,
+            muted: false,
+            joinedAt: Date.now()
+        });
+
+        // Listen for my incoming signaling messages (offers/answers/candidates from peers)
+        voiceSignalListenerRef = database.ref(`voiceSignals/${channelKey}/${mySessionUid}`);
+        voiceSignalListenerRef.on("child_added", async (snap) => {
+            const signal = snap.val();
+            await handleIncomingVoiceSignal(channelKey, signal);
+            snap.ref.remove();
+        });
+
+        peersToOffer.forEach(remoteUid => initiateVoiceOfferTo(channelKey, remoteUid));
+
+        // Watch for people leaving so I can tear down their connection. New
+        // arrivals will initiate an offer to me on their own (see above), so
+        // I don't need to react to child_added here.
+        if (voicePresenceListenerRef) voicePresenceListenerRef.off();
+        voicePresenceListenerRef = database.ref(`voicePresence/${channelKey}`);
+        voicePresenceListenerRef.on("value", (snapshot) => {
+            // Update participant list
+            renderVoiceParticipants(channelKey, snapshot);
+            
+            // Update my mute status if it changed externally
+            snapshot.forEach(child => {
+                if (child.key === mySessionUid) {
+                    const p = child.val();
+                    if (p.muted !== isMicMuted) {
+                        isMicMuted = p.muted || false;
+                        if (localAudioStream) {
+                            localAudioStream.getAudioTracks().forEach(track => track.enabled = !isMicMuted);
+                        }
+                        updateVoiceControlButtonsUI();
+                    }
+                }
+            });
+        });
+        
+        voicePresenceListenerRef.on("child_removed", (snap) => {
+            teardownVoicePeerConnection(snap.key);
+        });
+    }
+
+    function createVoicePeerConnection(channelKey, remoteUid) {
+        const pc = new RTCPeerConnection(RTC_ICE_SERVERS);
+        voicePeerConnections[remoteUid] = pc;
+
+        localAudioStream.getTracks().forEach(track => pc.addTrack(track, localAudioStream));
+
+        pc.onicecandidate = (event) => {
+            if (event.candidate) {
+                database.ref(`voiceSignals/${channelKey}/${remoteUid}`).push({
+                    fromUid: mySessionUid,
+                    type: "candidate",
+                    payload: event.candidate.toJSON()
+                });
+            }
+        };
+
+        pc.ontrack = (event) => {
+            let audioEl = voiceRemoteAudioEls[remoteUid];
+            if (!audioEl) {
+                audioEl = document.createElement("audio");
+                audioEl.autoplay = true;
+                audioEl.dataset.remoteUid = remoteUid;
+                remoteAudioContainer?.appendChild(audioEl);
+                voiceRemoteAudioEls[remoteUid] = audioEl;
+            }
+            audioEl.srcObject = event.streams[0];
+            audioEl.muted = isDeafened;
+        };
+
+        pc.onconnectionstatechange = () => {
+            if (["failed", "closed"].includes(pc.connectionState)) {
+                teardownVoicePeerConnection(remoteUid);
+            }
+        };
+
+        return pc;
+    }
+
+    async function initiateVoiceOfferTo(channelKey, remoteUid) {
+        const pc = createVoicePeerConnection(channelKey, remoteUid);
+        const offer = await pc.createOffer();
+        await pc.setLocalDescription(offer);
+        database.ref(`voiceSignals/${channelKey}/${remoteUid}`).push({
+            fromUid: mySessionUid,
+            type: "offer",
+            payload: { sdp: offer.sdp, type: offer.type }
+        });
+    }
+
+    async function handleIncomingVoiceSignal(channelKey, signal) {
+        if (!signal || !activeVoiceChannel) return;
+        const remoteUid = signal.fromUid;
+
+        if (signal.type === "offer") {
+            const pc = voicePeerConnections[remoteUid] || createVoicePeerConnection(channelKey, remoteUid);
+            await pc.setRemoteDescription(new RTCSessionDescription(signal.payload));
+            const answer = await pc.createAnswer();
+            await pc.setLocalDescription(answer);
+            database.ref(`voiceSignals/${channelKey}/${remoteUid}`).push({
+                fromUid: mySessionUid,
+                type: "answer",
+                payload: { sdp: answer.sdp, type: answer.type }
+            });
+        } else if (signal.type === "answer") {
+            const pc = voicePeerConnections[remoteUid];
+            if (pc) await pc.setRemoteDescription(new RTCSessionDescription(signal.payload));
+        } else if (signal.type === "candidate") {
+            const pc = voicePeerConnections[remoteUid];
+            if (pc) {
+                try { await pc.addIceCandidate(new RTCIceCandidate(signal.payload)); } catch (e) { /* ignore late candidates */ }
+            }
+        }
+    }
+
+    function teardownVoicePeerConnection(remoteUid) {
+        const pc = voicePeerConnections[remoteUid];
+        if (pc) { pc.close(); delete voicePeerConnections[remoteUid]; }
+        const audioEl = voiceRemoteAudioEls[remoteUid];
+        if (audioEl) { audioEl.remove(); delete voiceRemoteAudioEls[remoteUid]; }
+    }
+
+    async function leaveVoiceChannel() {
+        if (!activeVoiceChannel) return;
+        const channelKey = activeVoiceChannel;
+
+        voicePresenceListenerRef?.off();
+        voiceSignalListenerRef?.off();
+        database.ref(`voicePresence/${channelKey}/${mySessionUid}`).remove();
+        database.ref(`voiceSignals/${channelKey}/${mySessionUid}`).remove();
+
+        Object.keys(voicePeerConnections).forEach(teardownVoicePeerConnection);
+        localAudioStream?.getTracks().forEach(track => track.stop());
+        localAudioStream = null;
+
+        activeVoiceChannel = null;
+        if (voiceStatusBar) voiceStatusBar.style.display = "none";
+        document.querySelectorAll(".voice-channel-row").forEach(r => r.classList.remove("currently-joined"));
+    }
+
+    function updateVoiceControlButtonsUI() {
+        if (voiceMuteBtn) {
+            voiceMuteBtn.textContent = isMicMuted ? "🔇" : "🎤";
+            voiceMuteBtn.classList.toggle("active-off", isMicMuted);
+        }
+        if (voiceDeafenBtn) {
+            voiceDeafenBtn.textContent = isDeafened ? "🔕" : "🎧";
+            voiceDeafenBtn.classList.toggle("active-off", isDeafened);
+        }
+    }
+
+    voiceMuteBtn?.addEventListener("click", () => {
+        if (!localAudioStream) return;
+        isMicMuted = !isMicMuted;
+        localAudioStream.getAudioTracks().forEach(track => track.enabled = !isMicMuted);
+        if (activeVoiceChannel) {
+            database.ref(`voicePresence/${activeVoiceChannel}/${mySessionUid}/muted`).set(isMicMuted);
+        }
+        updateVoiceControlButtonsUI();
+    });
+
+    voiceDeafenBtn?.addEventListener("click", () => {
+        isDeafened = !isDeafened;
+        Object.values(voiceRemoteAudioEls).forEach(el => el.muted = isDeafened);
+        // Deafening also mutes your own mic, same as Discord.
+        if (isDeafened && localAudioStream) {
+            isMicMuted = true;
+            localAudioStream.getAudioTracks().forEach(track => track.enabled = false);
+            if (activeVoiceChannel) database.ref(`voicePresence/${activeVoiceChannel}/${mySessionUid}/muted`).set(true);
+        }
+        updateVoiceControlButtonsUI();
+    });
+
+    voiceLeaveBtn?.addEventListener("click", () => leaveVoiceChannel());
+
+    window.addEventListener("beforeunload", () => {
+        if (activeVoiceChannel) leaveVoiceChannel();
+    });
+
+    // voice channel list rendering is now handled inside renderCategorizedSidebar()
 
     // --- 5. PROFILE SCREEN INITIALIZATION (username + PIN claim) ---
     if (confirmProfileBtn) {
@@ -396,8 +919,66 @@ document.addEventListener("DOMContentLoaded", () => {
     }
 
     // Fire data synchronization on initial engine spin-up
-    initializeChannelMetadataManager();
+    initializeCategorizedChannelSidebar();
     syncChannelMessages(currentChannel);
+    watchPinnedMessagesForChannel(currentChannel);
+
+    // --- PINNED MESSAGES SYSTEM ---
+    function watchPinnedMessagesForChannel(channelKey) {
+        if (currentPinnedListenerRef) currentPinnedListenerRef.off();
+        currentPinnedListenerRef = database.ref(`channels/${channelKey}`).orderByChild("pinned").equalTo(true);
+        currentPinnedListenerRef.on("value", (snapshot) => {
+            latestPinnedMessagesData = snapshot.val() || {};
+            renderPinnedMessagesPanel();
+        });
+    }
+
+    function renderPinnedMessagesPanel() {
+        const pinnedIds = Object.keys(latestPinnedMessagesData);
+
+        if (pinnedCountBadge) {
+            if (pinnedIds.length > 0) {
+                pinnedCountBadge.textContent = pinnedIds.length;
+                pinnedCountBadge.style.display = "inline-block";
+            } else {
+                pinnedCountBadge.style.display = "none";
+            }
+        }
+
+        if (!pinnedPanelList) return;
+        pinnedPanelList.innerHTML = "";
+
+        if (pinnedIds.length === 0) {
+            pinnedPanelList.innerHTML = `<div class="pinned-empty-note">No pinned messages yet in #${escapeHTML(currentChannel)}.<br>Hover a message and click 📌 to pin it.</div>`;
+            return;
+        }
+
+        pinnedIds.forEach(msgId => {
+            const msg = latestPinnedMessagesData[msgId];
+            const item = document.createElement("div");
+            item.classList.add("pinned-item");
+            item.innerHTML = `
+                <div class="pinned-item-meta">
+                    <span class="pinned-item-username">${escapeHTML(msg.username)}</span>
+                    <button class="pinned-item-unpin-btn">Unpin</button>
+                </div>
+                <div class="pinned-item-text">${msg.text ? escapeHTML(msg.text) : "[Attachment]"}</div>
+            `;
+            item.querySelector(".pinned-item-unpin-btn").addEventListener("click", () => {
+                database.ref(`channels/${currentChannel}/${msgId}/pinned`).remove();
+                postSystemMessage(`📌 Unpinned a message from ${msg.username}`);
+            });
+            pinnedPanelList.appendChild(item);
+        });
+    }
+
+    pinnedMessagesBtn?.addEventListener("click", () => {
+        if (!pinnedMessagesPanel) return;
+        pinnedMessagesPanel.style.display = pinnedMessagesPanel.style.display === "none" ? "flex" : "none";
+    });
+    closePinnedPanelBtn?.addEventListener("click", () => {
+        if (pinnedMessagesPanel) pinnedMessagesPanel.style.display = "none";
+    });
 
     function parseShortcodes(text) {
         let processedText = text;
@@ -407,33 +988,73 @@ document.addEventListener("DOMContentLoaded", () => {
         return processedText;
     }
 
-    // --- 6. ATTACH IMAGE DATA LOADER ---
+    // --- 6. ATTACH IMAGE DATA LOADER (+ drag & drop) ---
+    function sendImageAttachmentFile(file) {
+        if (!file || !file.type.startsWith("image/")) return;
+        if (localMuteRegistry[currentUser.username.toLowerCase()]) {
+            alert("You are muted and cannot send files.");
+            return;
+        }
+        if (isChannelLockedForMe(currentChannel)) {
+            postSystemMessage(`🔒 #${currentChannel} is locked. Only admins can post here right now.`);
+            return;
+        }
+        if (file.size > 8 * 1024 * 1024) {
+            alert("That image is a bit large (over 8MB) — try a smaller one so it doesn't slow down the chat for everyone.");
+            return;
+        }
+
+        const fileReader = new FileReader();
+        fileReader.onload = () => {
+            const now = new Date();
+            const timeString = now.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+
+            database.ref(`channels/${currentChannel}`).push({
+                username: currentUser.username,
+                avatarUrl: currentUser.avatarUrl,
+                time: `Today at ${timeString}`,
+                timestamp: Date.now(),
+                text: "",
+                imageUrl: fileReader.result,
+                edited: false
+            });
+        };
+        fileReader.readAsDataURL(file);
+    }
+
     if (imageAttachmentFileInput) {
         imageAttachmentFileInput.addEventListener("change", (e) => {
-            if (localMuteRegistry[currentUser.username.toLowerCase()]) {
-                alert("You are muted and cannot send files.");
-                return;
-            }
             const file = e.target.files[0];
-            if (!file || !file.type.startsWith("image/")) return;
+            sendImageAttachmentFile(file);
+            imageAttachmentFileInput.value = "";
+        });
+    }
 
-            const fileReader = new FileReader();
-            fileReader.onload = () => {
-                const now = new Date();
-                const timeString = now.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    if (chatMessagesContainer) {
+        let dragCounter = 0;
 
-                database.ref(`channels/${currentChannel}`).push({
-                    username: currentUser.username,
-                    avatarUrl: currentUser.avatarUrl,
-                    time: `Today at ${timeString}`,
-                    timestamp: Date.now(),
-                    text: "", 
-                    imageUrl: fileReader.result, 
-                    edited: false
-                });
-                imageAttachmentFileInput.value = "";
-            };
-            fileReader.readAsDataURL(file);
+        chatMessagesContainer.addEventListener("dragenter", (e) => {
+            e.preventDefault();
+            if (!e.dataTransfer?.types?.includes("Files")) return;
+            dragCounter++;
+            dragDropOverlay?.classList.add("active");
+        });
+        chatMessagesContainer.addEventListener("dragover", (e) => {
+            e.preventDefault();
+        });
+        chatMessagesContainer.addEventListener("dragleave", (e) => {
+            e.preventDefault();
+            dragCounter = Math.max(0, dragCounter - 1);
+            if (dragCounter === 0) dragDropOverlay?.classList.remove("active");
+        });
+        chatMessagesContainer.addEventListener("drop", (e) => {
+            e.preventDefault();
+            dragCounter = 0;
+            dragDropOverlay?.classList.remove("active");
+
+            const files = Array.from(e.dataTransfer?.files || []).filter(f => f.type.startsWith("image/"));
+            if (files.length === 0) return;
+            files.forEach(sendImageAttachmentFile);
         });
     }
 
@@ -454,12 +1075,126 @@ document.addEventListener("DOMContentLoaded", () => {
     });
     document.addEventListener("click", () => {
         emojiPickerTray?.classList.remove("active");
+        gifPickerTray?.classList.remove("active");
         document.querySelectorAll(".reaction-picker-tray").forEach(t => t.remove());
     });
     cancelReplyBtn?.addEventListener("click", () => { activeReplyTargetId = null; if (replyPreviewBar) replyPreviewBar.style.display = "none"; });
     closeForwardModalBtn?.addEventListener("click", () => { if (forwardModal) forwardModal.style.display = "none"; messageToForwardData = null; });
     menuToggleBtn?.addEventListener("click", () => appContainer?.classList.add("menu-open"));
     menuOverlay?.addEventListener("click", () => appContainer?.classList.remove("menu-open"));
+
+    // --- GIF PICKER (powered by Tenor) ---
+    let gifSearchDebounceTimer = null;
+
+    gifMenuBtn?.addEventListener("click", (e) => {
+        e.stopPropagation();
+        emojiPickerTray?.classList.remove("active");
+        const willOpen = !gifPickerTray?.classList.contains("active");
+        gifPickerTray?.classList.toggle("active");
+        if (willOpen && gifResultsGrid && gifResultsGrid.innerHTML === "") {
+            loadGifResults("");
+        }
+    });
+    gifPickerTray?.addEventListener("click", (e) => e.stopPropagation());
+
+    gifSearchInput?.addEventListener("input", () => {
+        clearTimeout(gifSearchDebounceTimer);
+        gifSearchDebounceTimer = setTimeout(() => {
+            loadGifResults(gifSearchInput.value.trim());
+        }, 400);
+    });
+
+    async function loadGifResults(query) {
+        if (!gifResultsGrid) return;
+
+        if (!TENOR_API_KEY || TENOR_API_KEY === "YOUR_TENOR_API_KEY") {
+            gifResultsGrid.innerHTML = `<div class="gif-picker-note">GIF search needs a free Tenor API key.<br>Get one at tenor.com/gifapi and paste it into the <code>TENOR_API_KEY</code> constant near the top of script.js.</div>`;
+            return;
+        }
+
+        gifResultsGrid.innerHTML = `<div class="gif-picker-note">Loading GIFs...</div>`;
+
+        try {
+            const endpoint = query
+                ? `https://tenor.googleapis.com/v2/search?q=${encodeURIComponent(query)}&key=${TENOR_API_KEY}&client_key=cowmilk_chat&limit=24&media_filter=gif`
+                : `https://tenor.googleapis.com/v2/featured?key=${TENOR_API_KEY}&client_key=cowmilk_chat&limit=24&media_filter=gif`;
+
+            const response = await fetch(endpoint);
+            const data = await response.json();
+            const results = data.results || [];
+
+            if (results.length === 0) {
+                gifResultsGrid.innerHTML = `<div class="gif-picker-note">No GIFs found. Try a different search.</div>`;
+                return;
+            }
+
+            gifResultsGrid.innerHTML = "";
+            results.forEach(gif => {
+                const previewUrl = gif.media_formats?.tinygif?.url || gif.media_formats?.gif?.url;
+                const fullUrl = gif.media_formats?.gif?.url;
+                if (!previewUrl || !fullUrl) return;
+
+                const thumb = document.createElement("img");
+                thumb.classList.add("gif-result-thumb");
+                thumb.src = previewUrl;
+                thumb.loading = "lazy";
+                thumb.addEventListener("click", () => {
+                    sendGifMessage(fullUrl);
+                    gifPickerTray?.classList.remove("active");
+                });
+                gifResultsGrid.appendChild(thumb);
+            });
+        } catch (err) {
+            gifResultsGrid.innerHTML = `<div class="gif-picker-note">Couldn't reach Tenor right now. Check your connection and try again.</div>`;
+        }
+    }
+
+    function sendGifMessage(gifUrl) {
+        if (localMuteRegistry[currentUser.username.toLowerCase()]) {
+            alert("You are muted and cannot send GIFs.");
+            return;
+        }
+        if (isChannelLockedForMe(currentChannel)) {
+            postSystemMessage(`🔒 #${currentChannel} is locked. Only admins can post here right now.`);
+            return;
+        }
+        const now = new Date();
+        const timeString = now.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+        database.ref(`channels/${currentChannel}`).push({
+            username: currentUser.username,
+            avatarUrl: currentUser.avatarUrl,
+            time: `Today at ${timeString}`,
+            timestamp: Date.now(),
+            text: "",
+            imageUrl: gifUrl,
+            isGif: true,
+            edited: false
+        });
+    }
+
+    // --- IMAGE LIGHTBOX (click an image to inspect it larger) ---
+    chatMessagesContainer?.addEventListener("click", (e) => {
+        if (!e.target.classList.contains("msg-image-embed")) return;
+        openImageLightbox(e.target.src, e.target.dataset.uploader || "Unknown", e.target.dataset.uploadtime || "");
+    });
+
+    function openImageLightbox(src, uploader, time) {
+        if (!imageLightboxOverlay) return;
+        if (lightboxImage) lightboxImage.src = src;
+        if (lightboxUploader) lightboxUploader.textContent = uploader;
+        if (lightboxTime) lightboxTime.textContent = time;
+        if (lightboxOpenOriginal) lightboxOpenOriginal.href = src;
+        imageLightboxOverlay.style.display = "flex";
+    }
+    lightboxCloseBtn?.addEventListener("click", () => { if (imageLightboxOverlay) imageLightboxOverlay.style.display = "none"; });
+    imageLightboxOverlay?.addEventListener("click", (e) => {
+        if (e.target === imageLightboxOverlay) imageLightboxOverlay.style.display = "none";
+    });
+    document.addEventListener("keydown", (e) => {
+        if (e.key === "Escape" && imageLightboxOverlay && imageLightboxOverlay.style.display === "flex") {
+            imageLightboxOverlay.style.display = "none";
+        }
+    });
 
     // --- Message search (filters currently loaded messages in this channel) ---
     messageSearchInput?.addEventListener("input", () => {
@@ -484,6 +1219,7 @@ document.addEventListener("DOMContentLoaded", () => {
     });
     closeAdminPanelBtn?.addEventListener("click", () => { if (adminPanelModal) adminPanelModal.style.display = "none"; });
 
+    // --- Admin Panel: Purge ---
     adminPurgeBtn?.addEventListener("click", () => {
         const amount = parseInt(adminPurgeAmount?.value, 10);
         if (isNaN(amount) || amount <= 0) return alert("Enter a valid amount.");
@@ -497,7 +1233,70 @@ document.addEventListener("DOMContentLoaded", () => {
         });
     });
 
+    // --- Admin Panel: Clear User ---
+    adminClearUserBtn?.addEventListener("click", () => {
+        const targetUser = adminClearUserInput?.value.trim();
+        if (!targetUser) return alert("Enter a username to clear messages from.");
+        const lowerTarget = targetUser.toLowerCase();
+        database.ref(`channels/${currentChannel}`).limitToLast(200).once("value", (snapshot) => {
+            let updates = {};
+            let count = 0;
+            snapshot.forEach(child => {
+                const val = child.val();
+                if (val.username && val.username.toLowerCase() === lowerTarget) {
+                    updates[child.key] = null;
+                    count++;
+                }
+            });
+            if (count === 0) {
+                postSystemMessage(`No recent messages found from @${targetUser} in this channel.`);
+                return;
+            }
+            database.ref(`channels/${currentChannel}`).update(updates).then(() => {
+                postSystemMessage(`🧹 Cleared ${count} message(s) from @${targetUser} in #${currentChannel}.`);
+                adminClearUserInput.value = "";
+            });
+        });
+    });
+
+    // --- Admin Panel: Slowmode ---
+    adminSlowmodeBtn?.addEventListener("click", () => {
+        const seconds = parseInt(adminSlowmodeSeconds?.value, 10);
+        if (isNaN(seconds) || seconds < 0) return alert("Enter a valid number of seconds (0 to disable).");
+        database.ref(`serverMetadata/channelSettings/${currentChannel}/slowmodeSeconds`).set(seconds).then(() => {
+            postSystemMessage(seconds === 0
+                ? `🐢 Slowmode disabled in #${currentChannel}.`
+                : `🐢 Slowmode set to ${seconds}s in #${currentChannel}.`);
+            renderAdminPanel();
+        });
+    });
+
+    // --- Admin Panel: Lock Toggle ---
+    adminLockToggleBtn?.addEventListener("click", () => {
+        const currentLockState = channelSettingsCache[currentChannel]?.locked === true;
+        const newState = !currentLockState;
+        database.ref(`serverMetadata/channelSettings/${currentChannel}/locked`).set(newState).then(() => {
+            postSystemMessage(newState 
+                ? `🔒 #${currentChannel} is now locked. Only admins can send messages.`
+                : `🔓 #${currentChannel} has been unlocked.`);
+            renderAdminPanel();
+        });
+    });
+
     function renderAdminPanel() {
+        // Update lock button state
+        const isLocked = channelSettingsCache[currentChannel]?.locked === true;
+        if (adminLockToggleBtn) {
+            adminLockToggleBtn.textContent = isLocked ? "🔒 Locked: On" : "🔓 Locked: Off";
+        }
+
+        // Update slowmode input
+        const slowmode = channelSettingsCache[currentChannel]?.slowmodeSeconds || 0;
+        if (adminSlowmodeSeconds) {
+            adminSlowmodeSeconds.value = slowmode;
+        }
+
+        // Muted users list
         if (adminMutedList) {
             adminMutedList.innerHTML = "";
             const mutedNames = Object.keys(localMuteRegistry);
@@ -519,11 +1318,13 @@ document.addEventListener("DOMContentLoaded", () => {
             }
         }
 
+        // Channel delete list
         if (adminChannelDeleteList) {
             adminChannelDeleteList.innerHTML = "";
             database.ref("serverMetadata/channels").once("value", (snapshot) => {
                 snapshot.forEach(child => {
                     const chKey = child.key;
+                    if (chKey === currentChannel) return; // Can't delete current channel
                     const row = document.createElement("div");
                     row.classList.add("admin-list-row");
                     row.innerHTML = `<span># ${escapeHTML(chKey)}</span>`;
@@ -665,8 +1466,8 @@ document.addEventListener("DOMContentLoaded", () => {
     }
 
     function updateChannelUnreadDot(channelKey) {
-        if (!dynamicChannelContainerRail) return;
-        const chElement = dynamicChannelContainerRail.querySelector(`[data-ch="${CSS.escape(channelKey)}"]`);
+        if (!categorizedChannelListContainer) return;
+        const chElement = categorizedChannelListContainer.querySelector(`[data-ch="${CSS.escape(channelKey)}"]`);
         if (!chElement) return;
 
         const lastRead = getLastReadTimestamp(channelKey);
@@ -717,7 +1518,8 @@ document.addEventListener("DOMContentLoaded", () => {
             const editedBadgeHTML = msg.edited ? `<span class="msg-edited-tag">(edited)</span>` : '';
             const forwardedBadgeHTML = msg.forwarded ? `<span class="msg-forwarded-tag">Forwarded</span>` : '';
             const ttsBadgeHTML = msg.ttsMessage ? `<span class="msg-tts-tag">🔊 Spoken aloud</span>` : '';
-            let mediaEmbedHTML = msg.imageUrl ? `<img src="${escapeHTML(msg.imageUrl)}" class="msg-image-embed">` : '';
+            const pinnedBadgeHTML = msg.pinned ? `<span class="msg-pinned-tag">📌 Pinned</span>` : '';
+            let mediaEmbedHTML = msg.imageUrl ? `<img src="${escapeHTML(msg.imageUrl)}" class="msg-image-embed" data-uploader="${escapeHTML(msg.username)}" data-uploadtime="${escapeHTML(msg.time)}">` : '';
 
             const mentionsMe = !isSystemNotice && msg.text &&
                 msg.text.toLowerCase().includes("@" + currentUser.username.toLowerCase());
@@ -732,6 +1534,7 @@ document.addEventListener("DOMContentLoaded", () => {
             ` : '';
 
             const reactBtnHTML = !isSystemNotice ? `<button class="action-btn react-btn" title="Add Reaction">🙂</button>` : '';
+            const pinBtnHTML = !isSystemNotice ? `<button class="action-btn pin-btn" title="${msg.pinned ? 'Unpin Message' : 'Pin Message'}">📌</button>` : '';
 
             const linkPreviewHTML = !isSystemNotice ? buildLinkPreviewHTML(msg.text) : '';
 
@@ -758,7 +1561,7 @@ document.addEventListener("DOMContentLoaded", () => {
                     <div class="message-content">
                         <div class="message-meta">
                             <span class="msg-username">${escapeHTML(msg.username)}</span>
-                            <span class="msg-timestamp">${msg.time} ${editedBadgeHTML} ${forwardedBadgeHTML} ${ttsBadgeHTML}</span>
+                            <span class="msg-timestamp">${msg.time} ${editedBadgeHTML} ${forwardedBadgeHTML} ${ttsBadgeHTML} ${pinnedBadgeHTML}</span>
                         </div>
                         ${contentBodyHTML}
                         ${mediaEmbedHTML}
@@ -767,12 +1570,26 @@ document.addEventListener("DOMContentLoaded", () => {
                     </div>
                     <div class="message-actions" style="${isSystemNotice ? 'display:none !important;' : ''}">
                         ${reactBtnHTML}
+                        ${pinBtnHTML}
                         <button class="action-btn reply-btn" title="Reply">↩️</button>
                         <button class="action-btn forward-btn" title="Forward">➡️</button>
                         ${modifyToolsHTML}
                     </div>
                 </div>
             `;
+
+            const pinBtnEl = messageWrapper.querySelector(".pin-btn");
+            if (pinBtnEl) {
+                pinBtnEl.addEventListener("click", () => {
+                    if (msg.pinned) {
+                        database.ref(`channels/${currentChannel}/${msgId}/pinned`).remove();
+                        postSystemMessage(`📌 Unpinned a message from ${msg.username}`);
+                    } else {
+                        database.ref(`channels/${currentChannel}/${msgId}/pinned`).set(true);
+                        postSystemMessage(`📌 Pinned a message from ${msg.username}`);
+                    }
+                });
+            }
 
             messageWrapper.querySelector(".reply-btn").addEventListener("click", () => {
                 activeReplyTargetId = msgId;
@@ -822,7 +1639,10 @@ document.addEventListener("DOMContentLoaded", () => {
                     const newText = prompt("Edit your message:", msg.text);
                     if (newText !== null && newText.trim() !== "") {
                         database.ref(`channels/${currentChannel}/${msgId}`).update({
-                            text: parseShortcodes(newText.trim()), edited: true
+                            text: parseShortcodes(newText.trim()),
+                            edited: true
+                        }).then(() => {
+                            postSystemMessage(`✏️ ${msg.username} edited a message`);
                         });
                     }
                 });
@@ -872,7 +1692,8 @@ document.addEventListener("DOMContentLoaded", () => {
                                 timestamp: Date.now(),
                                 text: messageToForwardData.text,
                                 imageUrl: messageToForwardData.imageUrl || "",
-                                forwarded: true, edited: false
+                                forwarded: true, 
+                                edited: false
                             });
                             if (forwardModal) forwardModal.style.display = "none";
                             messageToForwardData = null;
@@ -897,7 +1718,8 @@ document.addEventListener("DOMContentLoaded", () => {
         const parts = inputText.trim().split(" ");
         const command = parts[0].toLowerCase();
 
-        if (command === "!purge" || command === "!mute") {
+        if (command === "!purge" || command === "!mute" || command === "!slowmode" ||
+            command === "!lock" || command === "!unlock" || command === "!clearuser" || command === "!announce") {
             if (!ADMIN_USERNAMES.includes(currentUser.username.toLowerCase())) {
                 postSystemMessage(`⛔ Access Denied: @${currentUser.username} does not have permission to run **${command}**.`);
                 return true;
@@ -982,7 +1804,122 @@ document.addEventListener("DOMContentLoaded", () => {
             return true;
         }
 
+        if (command === "!slowmode") {
+            const seconds = parseInt(parts[1], 10);
+            if (parts[1] === "off") {
+                database.ref(`serverMetadata/channelSettings/${currentChannel}/slowmodeSeconds`).remove().then(() => {
+                    postSystemMessage(`🐢 Slowmode disabled in #${currentChannel}.`);
+                });
+                return true;
+            }
+            if (isNaN(seconds) || seconds < 0) {
+                postSystemMessage(`⚠️ Usage: **!slowmode 10** (seconds) or **!slowmode off**.`);
+                return true;
+            }
+            database.ref(`serverMetadata/channelSettings/${currentChannel}/slowmodeSeconds`).set(seconds).then(() => {
+                postSystemMessage(seconds === 0
+                    ? `🐢 Slowmode disabled in #${currentChannel}.`
+                    : `🐢 Slowmode set to ${seconds}s in #${currentChannel}.`);
+            });
+            return true;
+        }
+
+        if (command === "!lock" || command === "!unlock") {
+            const shouldLock = command === "!lock";
+            database.ref(`serverMetadata/channelSettings/${currentChannel}/locked`).set(shouldLock).then(() => {
+                postSystemMessage(shouldLock
+                    ? `🔒 #${currentChannel} is now locked. Only admins can send messages.`
+                    : `🔓 #${currentChannel} has been unlocked.`);
+            });
+            return true;
+        }
+
+        if (command === "!clearuser") {
+            const targetUser = parts.slice(1).join(" ").replace("@", "").trim();
+            if (targetUser === "") {
+                postSystemMessage(`⚠️ Usage: **!clearuser @Username** to wipe their recent messages in this channel.`);
+                return true;
+            }
+            const lowerTarget = targetUser.toLowerCase();
+            database.ref(`channels/${currentChannel}`).limitToLast(200).once("value", (snapshot) => {
+                let updates = {};
+                let count = 0;
+                snapshot.forEach(child => {
+                    const val = child.val();
+                    if (val.username && val.username.toLowerCase() === lowerTarget) {
+                        updates[child.key] = null;
+                        count++;
+                    }
+                });
+                if (count === 0) {
+                    postSystemMessage(`No recent messages found from @${targetUser} in this channel.`);
+                    return;
+                }
+                database.ref(`channels/${currentChannel}`).update(updates).then(() => {
+                    postSystemMessage(`🧹 Cleared ${count} message(s) from @${targetUser} in #${currentChannel}.`);
+                });
+            });
+            return true;
+        }
+
+        if (command === "!announce") {
+            const announcementText = parts.slice(1).join(" ").trim();
+            if (announcementText === "") {
+                postSystemMessage(`⚠️ Usage: **!announce Server maintenance at 8pm** to post a highlighted announcement.`);
+                return true;
+            }
+            const now = new Date();
+            const timeString = now.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+            database.ref(`channels/${currentChannel}`).push({
+                username: currentUser.username,
+                avatarUrl: currentUser.avatarUrl,
+                time: `Today at ${timeString}`,
+                timestamp: Date.now(),
+                text: announcementText,
+                announcement: true,
+                edited: false
+            });
+            return true;
+        }
+
+        if (command === "!help") {
+            const isAdmin = ADMIN_USERNAMES.includes(currentUser.username.toLowerCase());
+            let helpText = "**Available commands:**\n!tts <message> — read a message aloud to everyone in this channel";
+            if (isAdmin) {
+                helpText += "\n!purge <amount> — delete recent messages\n!mute @user — toggle mute for a user\n!clearuser @user — delete a user's recent messages here\n!slowmode <seconds|off> — rate-limit this channel\n!lock / !unlock — restrict this channel to admins only\n!announce <message> — post a highlighted announcement";
+            }
+            postSystemMessage(helpText);
+            return true;
+        }
+
         return false;
+    }
+
+    // --- Lock / Slowmode enforcement helpers ---
+    function isChannelLockedForMe(channelKey) {
+        const isLocked = channelSettingsCache[channelKey]?.locked === true;
+        return isLocked && !ADMIN_USERNAMES.includes(currentUser.username.toLowerCase());
+    }
+
+    function getSlowmodeSecondsRemaining(channelKey) {
+        const slowmodeSeconds = channelSettingsCache[channelKey]?.slowmodeSeconds || 0;
+        if (slowmodeSeconds <= 0) return 0;
+        if (ADMIN_USERNAMES.includes(currentUser.username.toLowerCase())) return 0; // admins bypass slowmode
+        const lastSent = lastSentTimestampPerChannel[channelKey] || 0;
+        const elapsed = (Date.now() - lastSent) / 1000;
+        const remaining = Math.ceil(slowmodeSeconds - elapsed);
+        return remaining > 0 ? remaining : 0;
+    }
+
+    function updateChatInputLockPlaceholder() {
+        if (!chatInput) return;
+        if (isChannelLockedForMe(currentChannel)) {
+            chatInput.placeholder = `🔒 #${currentChannel} is locked`;
+            chatInput.disabled = true;
+        } else {
+            chatInput.disabled = false;
+            chatInput.placeholder = `Message #${currentChannel}`;
+        }
     }
 
     function postSystemMessage(noticeText) {
@@ -1016,6 +1953,18 @@ document.addEventListener("DOMContentLoaded", () => {
                     return;
                 }
 
+                if (isChannelLockedForMe(currentChannel)) {
+                    postSystemMessage(`🔒 #${currentChannel} is locked. Only admins can send messages here right now.`);
+                    chatInput.value = "";
+                    return;
+                }
+
+                const slowmodeRemaining = getSlowmodeSecondsRemaining(currentChannel);
+                if (slowmodeRemaining > 0) {
+                    postSystemMessage(`🐢 Slowmode is active here. Wait ${slowmodeRemaining}s before sending another message.`);
+                    return;
+                }
+
                 let messageText = parseShortcodes(rawInputText);
                 const now = new Date();
                 const timeString = now.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
@@ -1039,6 +1988,7 @@ document.addEventListener("DOMContentLoaded", () => {
                 database.ref(`channels/${currentChannel}`).push(outboundPayload);
                 database.ref(`typing/${mySessionUid}`).remove();
                 clearTimeout(typingTimeout);
+                lastSentTimestampPerChannel[currentChannel] = Date.now();
 
                 chatInput.value = "";
                 activeReplyTargetId = null;

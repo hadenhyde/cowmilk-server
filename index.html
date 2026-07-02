@@ -46,6 +46,17 @@
         </div>
     </div>
 
+    <div class="image-lightbox-overlay" id="imageLightboxOverlay" style="display:none;">
+        <button class="lightbox-close-btn" id="lightboxCloseBtn">×</button>
+        <img id="lightboxImage" src="" alt="">
+        <div class="lightbox-meta">
+            <div class="lightbox-meta-text">
+                <span id="lightboxUploader">Unknown</span> • <span id="lightboxTime"></span>
+            </div>
+            <a id="lightboxOpenOriginal" href="#" target="_blank" rel="noopener noreferrer" class="lightbox-open-original-btn">Open Original ↗</a>
+        </div>
+    </div>
+
     <div class="identity-modal" id="adminPanelModal" style="display: none;">
         <div class="modal-card admin-modal-card">
             <h2>🛡️ Admin Panel</h2>
@@ -57,6 +68,27 @@
                     <input type="number" id="adminPurgeAmount" min="1" value="10" placeholder="Amount">
                     <button class="join-server-btn admin-inline-btn" id="adminPurgeBtn">Purge</button>
                 </div>
+            </div>
+
+            <div class="admin-section">
+                <label>Purge Messages From a Specific User</label>
+                <div class="admin-inline-row">
+                    <input type="text" id="adminClearUserInput" placeholder="Username">
+                    <button class="join-server-btn admin-inline-btn" id="adminClearUserBtn">Clear</button>
+                </div>
+            </div>
+
+            <div class="admin-section">
+                <label>Slowmode (current channel)</label>
+                <div class="admin-inline-row">
+                    <input type="number" id="adminSlowmodeSeconds" min="0" value="0" placeholder="Seconds (0 = off)">
+                    <button class="join-server-btn admin-inline-btn" id="adminSlowmodeBtn">Set</button>
+                </div>
+            </div>
+
+            <div class="admin-section">
+                <label>Channel Lock (current channel)</label>
+                <button class="join-server-btn admin-inline-btn" id="adminLockToggleBtn" style="width:100%; margin-top:0;">🔓 Locked: Off</button>
             </div>
 
             <div class="admin-section">
@@ -89,13 +121,28 @@
                 <span class="dropdown-arrow">▼</span>
             </div>
             
-            <div class="channel-list-container">
-                <div class="channel-section-header">
-                    <span class="category">TEXT CHANNELS</span>
-                    <button class="create-channel-btn" id="createNewChannelActionBtn" title="Create Channel">+</button>
+            <div class="channel-list-top-controls">
+                <button class="channel-list-top-btn" id="createNewCategoryActionBtn" title="Create Category">+ Category</button>
+                <button class="channel-list-top-btn" id="createNewChannelActionBtn" title="Create Text Channel"># Channel</button>
+                <button class="channel-list-top-btn" id="createNewVoiceChannelActionBtn" title="Create Voice Channel">🔊 Channel</button>
+            </div>
+
+            <div class="channel-list-container" id="categorizedChannelListContainer">
                 </div>
-                <div class="channel-list" id="dynamicChannelContainerRail">
+
+            <div class="voice-status-bar" id="voiceStatusBar" style="display:none;">
+                <div class="voice-status-info">
+                    <span class="voice-status-dot"></span>
+                    <div class="voice-status-text">
+                        <div class="voice-status-label">Voice Connected</div>
+                        <div class="voice-status-channel" id="voiceStatusChannelName">general</div>
                     </div>
+                </div>
+                <div class="voice-status-controls">
+                    <button class="voice-ctrl-btn" id="voiceMuteBtn" title="Mute Microphone">🎤</button>
+                    <button class="voice-ctrl-btn" id="voiceDeafenBtn" title="Deafen">🎧</button>
+                    <button class="voice-ctrl-btn voice-leave-btn" id="voiceLeaveBtn" title="Disconnect">📞</button>
+                </div>
             </div>
 
             <div class="user-profile-bar">
@@ -121,9 +168,19 @@
                     <span class="hashtag">#</span> <span id="headerChannelName">welcome-and-rules</span>
                 </div>
                 <div class="header-right">
+                    <div class="connection-status" id="connectionStatus">🔴 Offline</div>
+                    <button class="pinned-messages-btn" id="pinnedMessagesBtn" title="Pinned Messages">📌<span class="pinned-count-badge" id="pinnedCountBadge" style="display:none;">0</span></button>
                     <input type="text" id="messageSearchInput" class="search-input" placeholder="🔍 Search messages...">
                 </div>
             </header>
+
+            <div class="pinned-messages-panel" id="pinnedMessagesPanel" style="display:none;">
+                <div class="pinned-panel-header">
+                    <span>📌 Pinned Messages</span>
+                    <button id="closePinnedPanelBtn">×</button>
+                </div>
+                <div class="pinned-panel-list" id="pinnedPanelList"></div>
+            </div>
 
             <div class="inner-content">
                 <div class="chat-area">
@@ -135,7 +192,10 @@
                         <button class="close-reply-btn" id="cancelReplyBtn">×</button>
                     </div>
 
-                    <div class="chat-messages">
+                    <div class="chat-messages" id="chatMessagesArea">
+                        <div class="drag-drop-overlay" id="dragDropOverlay">
+                            <div class="drag-drop-overlay-inner">📎 Drop image to send</div>
+                        </div>
                         </div>
 
                     <div class="typing-indicator-bar" id="typingIndicatorBar"></div>
@@ -146,7 +206,15 @@
                             <input type="file" id="imageAttachmentFileInput" accept="image/*" style="display: none;">
 
                             <input type="text" id="messageInputField" placeholder="Message #welcome-and-rules">
-                            
+
+                            <div class="gif-wrapper">
+                                <button class="gif-trigger-btn" id="gifMenuBtn" title="Send a GIF">GIF</button>
+                                <div class="gif-picker-tray" id="gifPickerTray">
+                                    <input type="text" id="gifSearchInput" class="gif-search-input" placeholder="Search Tenor GIFs...">
+                                    <div class="gif-results-grid" id="gifResultsGrid"></div>
+                                </div>
+                            </div>
+
                             <button class="tts-mute-toggle-btn" id="ttsMuteToggleBtn" title="Mute incoming TTS broadcasts for me">🔊</button>
 
                             <div class="emoji-wrapper">
@@ -169,6 +237,8 @@
             </div>
         </div>
     </div>
+
+    <div id="remoteAudioContainer" style="display:none;"></div>
 
     <script src="https://www.gstatic.com/firebasejs/10.8.0/firebase-app-compat.js"></script>
     <script src="https://www.gstatic.com/firebasejs/10.8.0/firebase-database-compat.js"></script>
